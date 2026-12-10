@@ -54,6 +54,24 @@ def _save(doc, **kw):
     return buf.getvalue()
 
 
+
+MAL_FONT = "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf"
+
+
+def _has_malayalam(text):
+    return any(0x0D00 <= ord(c) <= 0x0D7F for c in str(text or ""))
+
+
+def _insert(page, point, text, size, color):
+    """Insert text; use a Malayalam font when the text needs one."""
+    if _has_malayalam(text):
+        if not os.path.exists(MAL_FONT):
+            raise PdfError("I cannot write Malayalam text on a PDF here yet. English and numbers work.")
+        page.insert_text(point, text, fontsize=size, color=color, fontname="Mal", fontfile=MAL_FONT)
+    else:
+        page.insert_text(point, text, fontsize=size, color=color, fontname="helv")
+
+
 def op_merge(paths, params=None):
     if len(paths) < 2:
         raise PdfError("Merging needs at least two PDFs. Send them both, then say merge.")
@@ -208,7 +226,7 @@ def op_edit(paths, params):
                 except Exception:
                     col = (0, 0, 0)
             origin = pymupdf.Point(r.x0, r.y1 - size * 0.22)
-            page.insert_text(origin, repl, fontsize=size, color=col, fontname="helv")
+            _insert(page, origin, repl, size, col)
             hits += 1
     if not hits:
         raise PdfError("I could not find that text in the PDF, so I changed nothing.")
@@ -229,7 +247,7 @@ def op_addtext(paths, params):
     rect = page.rect
     x = float(params.get("x") if params.get("x") is not None else 40)
     y = float(params.get("y") if params.get("y") is not None else rect.height - 40)
-    page.insert_text(pymupdf.Point(x, y), text[:400], fontsize=size, color=(0, 0, 0), overlay=True)
+    _insert(page, pymupdf.Point(x, y), text[:400], size, (0, 0, 0))
     return _save(doc, garbage=3, deflate=True), "text-added.pdf", "application/pdf"
 
 
