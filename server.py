@@ -4,8 +4,8 @@ Two paths, VJ-style where a disk is needed:
   stream: direct URL with Content-Length, bytes go from the download straight into the upload, no disk.
   disk:   yt-dlp or unknown length, per-user folder, download, upload, delete.
 """
-import asyncio, json, os, re, shutil, time, hmac
-from urllib.parse import urlparse
+import asyncio, ipaddress, json, os, re, shutil, socket, time, hmac
+from urllib.parse import urlparse, urljoin
 import aiohttp
 from aiohttp import web
 from pygram import Client
@@ -31,6 +31,49 @@ VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
 client = None
 client_lock = asyncio.Lock()
 active = {}
+user_jobs = {}
+MAX_GLOBAL = int(os.environ.get("MAX_JOBS", "2"))
+MAX_PER_USER = 1
+
+
+def scrub(text):
+    """Never let the bot token or secrets reach a message or a log line."""
+    t = str(text)
+    for secret in (BOT_TOKEN, API_HASH, SECRET):
+        if secret:
+            t = t.replace(secret, "***")
+    return t
+
+
+def safe_url(url):
+    """Reject non-http(s) URLs and hosts that resolve to private, loopback, link-local or metadata addresses."""
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+        raise RuntimeError("blocked: only plain http(s) links are allowed")
+    host = u.hostname
+    try:
+        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise RuntimeError("download step failed: host not found")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved
+                or ip.is_unspecified or (ip.version == 6 and ip.ipv4_mapped and not ip.ipv4_mapped.is_global)):
+            raise RuntimeError("blocked: that address is internal")
+    return url
+
+
+async def open_checked(session, url, hops=5):
+    """GET with manual redirects so every hop is checked against safe_url."""
+    for _ in range(hops + 1):
+        safe_url(url)
+        r = await session.get(url, allow_redirects=False)
+        if r.status in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+            url = urljoin(str(r.url), r.headers["Location"])
+            r.release()
+            continue
+        return r
+    raise RuntimeError("download step failed: too many redirects")
 
 
 async def get_client():
@@ -71,7 +114,9 @@ def fname_from(url, headers):
     cd = headers.get("Content-Disposition", "")
     m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)', cd)
     name = m.group(1) if m else os.path.basename(urlparse(url).path) or "file"
-    return re.sub(r"[\\/:*?\"<>|]", "_", name)[:120]
+    name = os.path.basename(name.replace("\\", "/"))
+    name = re.sub(r"[^\w .()\[\]+,@=-]", "_", name).lstrip(".").strip() or "file"
+    return name[:120]
 
 
 async def say(chat_id, reply_to, text):
@@ -83,7 +128,8 @@ async def say(chat_id, reply_to, text):
 async def stream_job(job, msg_id):
     url, chat_id = job["url"], job["chat_id"]
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=20)) as s:
-        async with s.get(url, allow_redirects=True) as r:
+        r = await open_checked(s, url)
+        async with r:
             if r.status >= 400:
                 raise RuntimeError(f"download step failed: HTTP {r.status}")
             size = int(r.headers.get("Content-Length") or 0)
@@ -123,7 +169,8 @@ async def disk_job(job, msg_id):
             cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "m4a"]
         else:
             cmd += ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
-        code, so, se = await run(cmd + [url])
+        safe_url(url)
+        code, so, se = await run(cmd + ["--", url])
         if code != 0:
             if any(m in se.lower() for m in BLOCK_MARKS):
                 raise RuntimeError("yt-dlp blocked, try again")
@@ -142,11 +189,14 @@ async def disk_job(job, msg_id):
 
 async def direct_to_disk(job, msg_id, folder, free):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=20)) as s:
-        async with s.get(job["url"], allow_redirects=True) as r:
+        r = await open_checked(s, job["url"])
+        async with r:
             if r.status >= 400:
                 raise RuntimeError(f"download step failed: HTTP {r.status}")
             name = fname_from(str(r.url), r.headers)
             path = os.path.join(folder, name)
+            if os.path.dirname(os.path.realpath(path)) != os.path.realpath(folder):
+                raise RuntimeError("blocked: bad file name")
             got = 0
             with open(path, "wb") as fh:
                 async for ch in r.content.iter_chunked(1048576):
@@ -181,18 +231,28 @@ async def handle_job(job):
         print("DONE", done, flush=True)
         await bot_api("editMessageText", chat_id=chat_id, message_id=msg_id, text=f"Done: {done}")
     except Exception as e:  # noqa: BLE001
-        print("FAIL", repr(e), flush=True)
-        await bot_api("editMessageText", chat_id=chat_id, message_id=msg_id, text=f"Failed: {str(e)[:300]}")
+        print("FAIL", scrub(repr(e)), flush=True)
+        await bot_api("editMessageText", chat_id=chat_id, message_id=msg_id, text=f"Failed: {scrub(e)[:300]}")
     finally:
         active.pop(job["id"], None)
+        user_jobs[job["user_id"]] = max(0, user_jobs.get(job["user_id"], 1) - 1)
 
 
 async def post_job(req):
-    if not SECRET or not hmac.compare_digest(req.headers.get("x-key", ""), SECRET):
+    if not SECRET or not hmac.compare_digest(req.headers.get("x-key", "").encode(), SECRET.encode()):
         return web.json_response({"error": "unauthorized"}, status=401)
-    job = await req.json()
-    if not str(job.get("url", "")).startswith(("http://", "https://")) or not job.get("chat_id"):
+    try:
+        job = await req.json()
+        job = {"url": str(job["url"])[:2000], "chat_id": int(job["chat_id"]), "reply_to": int(job["reply_to"]) if job.get("reply_to") else None,
+               "user_id": int(job.get("user_id") or job["chat_id"]), "mode": "audio" if job.get("mode") == "audio" else "video"}
+        safe_url(job["url"])
+    except RuntimeError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    except Exception:
         return web.json_response({"error": "bad job"}, status=400)
+    if len(active) >= MAX_GLOBAL or user_jobs.get(job["user_id"], 0) >= MAX_PER_USER:
+        return web.json_response({"error": "busy"}, status=429)
+    user_jobs[job["user_id"]] = user_jobs.get(job["user_id"], 0) + 1
     job["id"] = f"{job['chat_id']}-{int(time.time() * 1000)}"
     active[job["id"]] = asyncio.ensure_future(handle_job(job))
     return web.json_response({"ok": True, "id": job["id"]})
@@ -206,7 +266,7 @@ async def health(req):
 
 async def main():
     os.makedirs(WORKDIR, exist_ok=True)
-    app = web.Application()
+    app = web.Application(client_max_size=4096)
     app.add_routes([web.get("/health", health), web.post("/job", post_job)])
     runner = web.AppRunner(app)
     await runner.setup()

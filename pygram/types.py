@@ -250,7 +250,7 @@ class Message(Object):
         if isinstance(media, raw.MessageMediaPhoto) and isinstance(media.photo, raw.Photo):
             kw["photo"] = Photo.from_raw(media.photo)
             kw["caption"] = m.message or None
-            kw["caption_entities"] = [MessageEntity.from_raw(e) for e in m.entities] or None
+            kw["caption_entities"] = [MessageEntity.from_raw(e) for e in (m.entities or [])] or None
         elif isinstance(media, raw.MessageMediaDocument) and isinstance(media.document, raw.Document):
             doc = media.document
             kinds = {type(a).__name__ for a in doc.attributes}
@@ -263,14 +263,14 @@ class Message(Object):
             else:
                 kw["document"] = Document.from_raw(doc)
             kw["caption"] = m.message or None
-            kw["caption_entities"] = [MessageEntity.from_raw(e) for e in m.entities] or None
+            kw["caption_entities"] = [MessageEntity.from_raw(e) for e in (m.entities or [])] or None
         elif isinstance(media, raw.MessageMediaGeo):
             kw["location"] = Location.from_raw(media.geo)
         elif isinstance(media, raw.MessageMediaContact):
             kw["contact"] = Contact.from_raw(media)
         else:
             kw["text"] = m.message or None
-            kw["entities"] = [MessageEntity.from_raw(e) for e in m.entities] or None
+            kw["entities"] = [MessageEntity.from_raw(e) for e in (m.entities or [])] or None
         from_user = None
         if m.from_id is not None:
             from_user = Chat.from_peer(m.from_id, users, chats)
