@@ -4,12 +4,13 @@ Two paths, VJ-style where a disk is needed:
   stream: direct URL with Content-Length, bytes go from the download straight into the upload, no disk.
   disk:   yt-dlp or unknown length, per-user folder, download, upload, delete.
 """
-import asyncio, ipaddress, json, os, re, shutil, socket, time, hmac
+import asyncio, base64, ipaddress, json, os, re, shutil, socket, tempfile, time, hmac
 from urllib.parse import urlparse, urljoin
 import aiohttp
 from aiohttp import web
 from pygram import Client
 from pygram.media import MAX_UPLOAD
+from pdfops import OPS, PdfError, ocr_text, run_op as run_pdf_op
 from pygram.raw import types as rtypes
 
 
@@ -27,6 +28,31 @@ LIMIT = int(os.environ.get("MAX_BYTES", str(MAX_UPLOAD)))
 YTDLP_HOSTS = re.compile(r"(youtube\.com|youtu\.be|vimeo\.com|instagram\.com|tiktok\.com|twitter\.com|x\.com|facebook\.com|reddit\.com|soundcloud\.com|dailymotion\.com)", re.I)
 BLOCK_MARKS = ("sign in to confirm", "not a bot", "http error 403", "please sign in", "confirm you")
 VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
+
+# Optional: a cached yt-dlp YouTube login (OAuth device flow), base64 of the cache file,
+# supplied through the environment so it never lands in the image or the repo.
+OAUTH_B64 = os.environ.get("YTDLP_OAUTH_B64", "")
+OAUTH_FILE = os.environ.get("YTDLP_OAUTH_FILE", "youtube-oauth.json")
+CACHE_DIR = os.environ.get("XDG_CACHE_HOME", "/tmp/ytcache")
+
+
+def setup_oauth():
+    """Write the cached YouTube login into the cache dir so yt-dlp can use it."""
+    if not OAUTH_B64:
+        return False
+    try:
+        import base64
+        os.makedirs(os.path.join(CACHE_DIR, "yt-dlp"), exist_ok=True)
+        path = os.path.join(CACHE_DIR, "yt-dlp", OAUTH_FILE)
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(OAUTH_B64))
+        os.chmod(path, 0o600)
+        os.environ["XDG_CACHE_HOME"] = CACHE_DIR
+        return True
+    except Exception:
+        return False
+
+OAUTH_READY = setup_oauth()
 
 client = None
 client_lock = asyncio.Lock()
@@ -165,6 +191,8 @@ async def disk_job(job, msg_id):
         out = os.path.join(folder, "%(title).80s.%(ext)s")
         mode = job.get("mode", "video")
         cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "--newline", "-o", out, "--max-filesize", str(min(LIMIT, free - 50 * 1048576))]
+        if OAUTH_READY:
+            cmd += ["--username", "oauth", "--password", ""]
         if mode == "audio":
             cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "m4a"]
         else:
@@ -172,7 +200,10 @@ async def disk_job(job, msg_id):
         safe_url(url)
         code, so, se = await run(cmd + ["--", url])
         if code != 0:
-            if any(m in se.lower() for m in BLOCK_MARKS):
+            low = se.lower()
+            if "enter the code" in low or "google.com/device" in low:
+                raise RuntimeError("YouTube login expired, needs re-approval")
+            if any(m in low for m in BLOCK_MARKS):
                 raise RuntimeError("yt-dlp blocked, try again")
             if "max-filesize" in se.lower() or "larger than" in se.lower():
                 raise RuntimeError(f"download step failed: file larger than free disk ({free // 1048576} MB free) or the {LIMIT // 1048576} MB cap")
@@ -258,6 +289,197 @@ async def post_job(req):
     return web.json_response({"ok": True, "id": job["id"]})
 
 
+# ---------------------------------------------------------------- PDF toolkit
+PDF_MAX = 25 * 1048576
+pdf_slots = asyncio.Semaphore(2)
+
+
+async def tg_download(file_id, dest):
+    info = await bot_api("getFile", file_id=file_id)
+    fp = (info.get("result") or {}).get("file_path")
+    if not fp:
+        raise RuntimeError("Telegram would not give me that file")
+    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fp}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as s:
+        async with s.get(url) as r:
+            if r.status != 200:
+                raise RuntimeError("Telegram download failed")
+            with open(dest, "wb") as f:
+                async for chunk in r.content.iter_chunked(65536):
+                    f.write(chunk)
+    if os.path.getsize(dest) > PDF_MAX:
+        raise RuntimeError("That file is bigger than 25 MB")
+    return dest
+
+
+async def tg_send_document(chat_id, path, filename, mime, caption=None, reply_to=None):
+    form = aiohttp.FormData()
+    form.add_field("chat_id", str(chat_id))
+    if caption:
+        form.add_field("caption", caption[:900])
+    if reply_to:
+        form.add_field("reply_parameters", json.dumps({"message_id": reply_to, "allow_sending_without_reply": True}))
+    with open(path, "rb") as fh:
+        form.add_field("document", fh, filename=filename, content_type=mime)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as s:
+            async with s.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument", data=form) as r:
+                try:
+                    return await r.json()
+                except Exception:
+                    return {}
+
+
+async def post_pdf(req):
+    if not SECRET or not hmac.compare_digest(req.headers.get("x-key", "").encode(), SECRET.encode()):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        body = await req.json()
+    except Exception:
+        return web.json_response({"error": "bad body"}, status=400)
+    op = str(body.get("op") or "")
+    params = body.get("params") or {}
+    if op not in OPS:
+        return web.json_response({"error": "unknown op"}, status=400)
+    chat_id = body.get("chat_id")
+    reply_to = body.get("reply_to")
+    tmp = tempfile.mkdtemp(prefix="pdf-", dir=WORKDIR if os.path.isdir(WORKDIR) else "/tmp")
+    try:
+        paths = []
+        fids = body.get("file_ids") or ([body.get("file_id")] if body.get("file_id") else [])
+        for i, fid in enumerate(fids[:8]):
+            dest = os.path.join(tmp, f"in{i}.pdf")
+            await tg_download(str(fid), dest)
+            paths.append(dest)
+        b64 = body.get("file_b64")
+        if not paths and b64:
+            raw = base64.b64decode(b64)
+            if len(raw) > PDF_MAX:
+                return web.json_response({"error": "too big"}, status=413)
+            dest = os.path.join(tmp, "in0.pdf")
+            with open(dest, "wb") as f:
+                f.write(raw)
+            paths.append(dest)
+        if not paths:
+            return web.json_response({"error": "no input file"}, status=400)
+        async with pdf_slots:
+            data, filename, mime = await asyncio.to_thread(run_pdf_op, op, paths, params)
+        out_path = os.path.join(tmp, filename)
+        with open(out_path, "wb") as f:
+            f.write(data)
+        if not chat_id:
+            return web.Response(body=data, content_type=mime,
+                                headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        res = await tg_send_document(int(chat_id), out_path, filename, mime,
+                                     caption=body.get("caption") or None,
+                                     reply_to=int(reply_to) if reply_to else None)
+        if not res.get("ok"):
+            return web.json_response({"error": "telegram send failed", "detail": str(res)[:300]}, status=502)
+        return web.json_response({"ok": True, "file": filename, "bytes": len(data)})
+    except PdfError as e:
+        if chat_id:
+            await say(int(chat_id), int(reply_to) if reply_to else None, str(e))
+            return web.json_response({"ok": False, "error": str(e)}, status=200)
+        return web.json_response({"error": str(e)}, status=400)
+    except RuntimeError as e:
+        if chat_id:
+            await say(int(chat_id), int(reply_to) if reply_to else None, str(e))
+            return web.json_response({"ok": False, "error": str(e)}, status=200)
+        return web.json_response({"error": str(e)}, status=400)
+    except Exception as e:
+        print("PDFERR", scrub(str(e))[:200], flush=True)
+        return web.json_response({"error": "pdf operation failed"}, status=500)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+ocr_slots = asyncio.Semaphore(1)
+
+
+async def post_ocr(req):
+    if not SECRET or not hmac.compare_digest(req.headers.get("x-key", "").encode(), SECRET.encode()):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        body = await req.json()
+    except Exception:
+        return web.json_response({"error": "bad body"}, status=400)
+    chat_id = body.get("chat_id")
+    reply_to = body.get("reply_to")
+    lang = str(body.get("lang") or "auto")
+    tmp = tempfile.mkdtemp(prefix="ocr-", dir=WORKDIR if os.path.isdir(WORKDIR) else "/tmp")
+    try:
+        paths = []
+        fids = body.get("file_ids") or ([body.get("file_id")] if body.get("file_id") else [])
+        for i, fid in enumerate(fids[:4]):
+            dest = os.path.join(tmp, f"in{i}")
+            await tg_download(str(fid), dest)
+            paths.append(dest)
+        b64 = body.get("file_b64")
+        if not paths and b64:
+            raw = base64.b64decode(b64)
+            if len(raw) > PDF_MAX:
+                return web.json_response({"error": "too big"}, status=413)
+            dest = os.path.join(tmp, "in0")
+            with open(dest, "wb") as f:
+                f.write(raw)
+            paths.append(dest)
+        if not paths:
+            return web.json_response({"error": "no input file"}, status=400)
+        async with ocr_slots:
+            text, meta = await asyncio.to_thread(ocr_text, paths, lang)
+        meta["ok"] = True
+        meta["text"] = text
+        if not chat_id:
+            if len(text) > 400000:
+                text = text[:400000]
+                meta["text"] = text
+            return web.json_response(meta)
+
+        cid = int(chat_id)
+        rt = int(reply_to) if reply_to else None
+        if meta.get("note"):
+            await say(cid, rt, meta["note"])
+        if not text.strip():
+            await say(cid, rt, "I found no readable text in that file.")
+            return web.json_response({"ok": True, "chars": 0, "pages": meta.get("pages", 0)})
+        sent = 0
+        rest = text
+        while rest and sent < 3:
+            piece = rest[:3800]
+            if sent == 2 and len(rest) > 3800:
+                cut = piece.rfind("\n")
+                if cut > 2000:
+                    piece = piece[:cut]
+            await say(cid, rt if sent == 0 else None, piece)
+            rest = rest[len(piece):].lstrip()
+            sent += 1
+        if rest.strip():
+            out_path = os.path.join(tmp, "text.txt")
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(text)
+            await tg_send_document(cid, out_path, "text.txt", "text/plain",
+                                   caption="The full text, %d characters." % len(text),
+                                   reply_to=rt)
+        if meta.get("truncated"):
+            await say(cid, None, "That file was long, so I read the first %d pages." % meta.get("pages", 0))
+        return web.json_response({"ok": True, "chars": len(text), "pages": meta.get("pages", 0),
+                                  "ocr_pages": meta.get("ocr_pages", 0), "lang": meta.get("lang")})
+    except PdfError as e:
+        if chat_id:
+            await say(int(chat_id), int(reply_to) if reply_to else None, str(e))
+            return web.json_response({"ok": False, "error": str(e)}, status=200)
+        return web.json_response({"error": str(e)}, status=400)
+    except RuntimeError as e:
+        if chat_id:
+            await say(int(chat_id), int(reply_to) if reply_to else None, str(e))
+            return web.json_response({"ok": False, "error": str(e)}, status=200)
+        return web.json_response({"error": str(e)}, status=400)
+    except Exception as e:
+        print("OCRERR", scrub(str(e))[:200], flush=True)
+        return web.json_response({"error": "ocr failed"}, status=500)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def health(req):
     du = shutil.disk_usage(WORKDIR if os.path.isdir(WORKDIR) else "/tmp")
     return web.json_response({"ok": True, "jobs": len(active), "disk_free_mb": du.free // 1048576,
@@ -266,8 +488,8 @@ async def health(req):
 
 async def main():
     os.makedirs(WORKDIR, exist_ok=True)
-    app = web.Application(client_max_size=4096)
-    app.add_routes([web.get("/health", health), web.post("/job", post_job)])
+    app = web.Application(client_max_size=32 * 1048576)
+    app.add_routes([web.get("/health", health), web.post("/job", post_job), web.post("/pdf", post_pdf), web.post("/ocr", post_ocr)])
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "10000"))).start()
