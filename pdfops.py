@@ -55,7 +55,18 @@ def _save(doc, **kw):
 
 
 
-MAL_FONT = "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf"
+MAL_FONTS = ["/app/fonts/NotoSansMalayalam-Regular.ttf",
+             "/usr/share/fonts/truetype/noto/NotoSansMalayalam-Regular.ttf"]
+
+
+def _mal_font():
+    for f in MAL_FONTS:
+        if os.path.exists(f):
+            return f
+    return None
+
+
+MAL_FONT = None
 
 
 def _has_malayalam(text):
@@ -65,9 +76,10 @@ def _has_malayalam(text):
 def _insert(page, point, text, size, color):
     """Insert text; use a Malayalam font when the text needs one."""
     if _has_malayalam(text):
-        if not os.path.exists(MAL_FONT):
+        font = _mal_font()
+        if not font:
             raise PdfError("I cannot write Malayalam text on a PDF here yet. English and numbers work.")
-        page.insert_text(point, text, fontsize=size, color=color, fontname="Mal", fontfile=MAL_FONT)
+        page.insert_text(point, text, fontsize=size, color=color, fontname="Mal", fontfile=font)
     else:
         page.insert_text(point, text, fontsize=size, color=color, fontname="helv")
 
