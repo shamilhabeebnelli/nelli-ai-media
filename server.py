@@ -350,6 +350,14 @@ async def post_pdf(req):
             dest = os.path.join(tmp, f"in{i}.pdf")
             await tg_download(str(fid), dest)
             paths.append(dest)
+        for i, item in enumerate((body.get("files_b64") or [])[:8]):
+            raw = base64.b64decode(item)
+            if len(raw) > PDF_MAX:
+                return web.json_response({"error": "too big"}, status=413)
+            dest = os.path.join(tmp, f"in{i}.pdf")
+            with open(dest, "wb") as f:
+                f.write(raw)
+            paths.append(dest)
         b64 = body.get("file_b64")
         if not paths and b64:
             raw = base64.b64decode(b64)
