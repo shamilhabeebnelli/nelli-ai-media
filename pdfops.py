@@ -164,13 +164,17 @@ def op_unlock(paths, params):
 def op_watermark(paths, params):
     text = str(params.get("text") or "").strip() or "CONFIDENTIAL"
     doc = _open(paths[0], params.get("password"))
+    label = text[:60]
     for page in doc:
         rect = page.rect
         size = max(18, min(rect.width, rect.height) / 12)
-        origin = pymupdf.Point(rect.width * 0.10, rect.height * 0.75)
+        width = pymupdf.get_text_length(label, fontname="helv", fontsize=size)
+        cx, cy = rect.width / 2.0, rect.height / 2.0
+        half = width / 2.0
+        origin = pymupdf.Point(cx - half * 0.7071, cy + half * 0.7071)
         page.insert_text(
             origin,
-            text[:60],
+            label,
             fontsize=size,
             color=(0.6, 0.6, 0.6),
             overlay=True,
