@@ -109,14 +109,17 @@ def op_compress(paths, params):
 def op_tojpg(paths, params):
     doc = _open(paths[0], params.get("password"))
     dpi = int(params.get("dpi") or RENDER_DPI)
-    n = min(doc.page_count, MAX_PAGES_RENDER)
     quality = int(params.get("quality") or 80)
-    if n == 1:
-        pix = doc[0].get_pixmap(dpi=dpi)
-        return pix.tobytes("jpg", jpg_quality=quality), "page-1.jpg", "image/jpeg"
+    if params.get("pages"):
+        idxs = parse_pages(params.get("pages"), doc.page_count)[:MAX_PAGES_RENDER]
+    else:
+        idxs = list(range(min(doc.page_count, MAX_PAGES_RENDER)))
+    if len(idxs) == 1:
+        pix = doc[idxs[0]].get_pixmap(dpi=dpi)
+        return pix.tobytes("jpg", jpg_quality=quality), "page-%d.jpg" % (idxs[0] + 1), "image/jpeg"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for i in range(n):
+        for i in idxs:
             pix = doc[i].get_pixmap(dpi=dpi)
             z.writestr("page-%02d.jpg" % (i + 1), pix.tobytes("jpg", jpg_quality=quality))
     return buf.getvalue(), "pages.zip", "application/zip"
