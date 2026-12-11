@@ -3,6 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 RUN mkdir -p /app/fonts && python -c "import urllib.request;urllib.request.urlretrieve('https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSansMalayalam/NotoSansMalayalam-Regular.ttf','/app/fonts/NotoSansMalayalam-Regular.ttf')"
 WORKDIR /app
 COPY requirements.txt .
+COPY pygram ./pygram
 RUN pip install --no-cache-dir -r requirements.txt && apt-get purge -y gcc python3-dev && apt-get autoremove -y
 COPY . .
 ENV PORT=10000

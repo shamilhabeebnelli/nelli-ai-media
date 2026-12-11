@@ -20,6 +20,7 @@ def peer(chat_id):
 
 
 SECRET = os.environ.get("MEDIA_SECRET", "")
+BUILD = "2026-12-11-pygram"
 API_ID = int(os.environ.get("TG_API_ID", "0"))
 API_HASH = os.environ.get("TG_API_HASH", "")
 BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
@@ -490,7 +491,7 @@ async def post_ocr(req):
 
 async def health(req):
     du = shutil.disk_usage(WORKDIR if os.path.isdir(WORKDIR) else "/tmp")
-    return web.json_response({"ok": True, "jobs": len(active), "disk_free_mb": du.free // 1048576,
+    return web.json_response({"ok": True, "build": BUILD, "jobs": len(active), "disk_free_mb": du.free // 1048576,
                               "disk_total_mb": du.total // 1048576, "limit_mb": LIMIT // 1048576})
 
 

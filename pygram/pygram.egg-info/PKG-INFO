@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: pygram
+Version: 0.1.0
+Summary: Unofficial Telegram MTProto client library for Python (Py-Gram)
+Author: Shamil Habeeb Nelli
+Requires-Python: >=3.9
+Dynamic: author
+Dynamic: requires-python
+Dynamic: summary

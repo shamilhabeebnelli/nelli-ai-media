@@ -1,3 +1,4 @@
+./pygram
 yt-dlp
 aiohttp
 cryptography>=42
