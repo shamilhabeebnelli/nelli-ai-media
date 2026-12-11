@@ -198,7 +198,7 @@ async def disk_job(job, msg_id):
         if OAUTH_READY:
             cmd += ["--username", "oauth", "--password", ""]
         if mode == "audio":
-            cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "m4a"]
+            cmd += ["-f", "bestaudio/best", "-x", "--audio-format", job.get("audio_format") or "m4a"]
         else:
             cmd += ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
         safe_url(url)
@@ -282,15 +282,27 @@ def biggest_file(folder):
     return best
 
 
-async def hls_download(url, folder, cap, seconds):
+HLS_AUDIO = {"mp3": ["-c:a", "libmp3lame", "-q:a", "2", "-vn"],
+             "m4a": ["-c:a", "aac", "-b:a", "192k", "-vn"],
+             "opus": ["-c:a", "libopus", "-b:a", "128k", "-vn"]}
+
+
+async def hls_download(url, folder, cap, seconds, audio_format=None):
     """Download an HLS or DASH stream with ffmpeg (already in the image)."""
     os.makedirs(folder, exist_ok=True)
-    out = os.path.join(folder, "stream.mp4")
-    base = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-user_agent", UA,
-            "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
-            "-rw_timeout", "30000000", "-i", url, "-c", "copy", "-fs", str(cap)]
+    fmt = (audio_format or "").lower()
+    if fmt in HLS_AUDIO:
+        out = os.path.join(folder, "audio." + ("mp4" if fmt == "m4a" else fmt))
+        base = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-user_agent", UA,
+                "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                "-rw_timeout", "30000000", "-i", url] + HLS_AUDIO[fmt] + ["-fs", str(cap)]
+    else:
+        out = os.path.join(folder, "stream.mp4")
+        base = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-user_agent", UA,
+                "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                "-rw_timeout", "30000000", "-i", url, "-c", "copy", "-fs", str(cap)]
     last = ""
-    for extra in (["-bsf:a", "aac_adtstoasc"], []):
+    for extra in (["-bsf:a", "aac_adtstoasc"], []) if fmt not in HLS_AUDIO else ([],):
         code, so, se = await run(base + extra + [out], timeout=seconds)
         last = (se or so or "").strip()
         if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -305,7 +317,8 @@ async def hls_job(job, msg_id):
     try:
         free = shutil.disk_usage(WORKDIR).free
         cap = min(LIMIT, free - 50 * 1048576)
-        path = await hls_download(job["url"], folder, cap, HLS_SECONDS)
+        path = await hls_download(job["url"], folder, cap, HLS_SECONDS,
+                                  job.get("audio_format") if job.get("mode") == "audio" else None)
         return await upload_file_path(job, msg_id, path)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -339,7 +352,8 @@ async def post_job(req):
     try:
         job = await req.json()
         job = {"url": str(job["url"])[:2000], "chat_id": int(job["chat_id"]), "reply_to": int(job["reply_to"]) if job.get("reply_to") else None,
-               "user_id": int(job.get("user_id") or job["chat_id"]), "mode": "audio" if job.get("mode") == "audio" else "video"}
+               "user_id": int(job.get("user_id") or job["chat_id"]), "mode": "audio" if job.get("mode") == "audio" else "video",
+               "audio_format": str(job.get("audio_format") or "m4a").lower() if str(job.get("audio_format") or "m4a").lower() in ("mp3", "m4a", "opus") else "m4a"}
         safe_url(job["url"])
     except RuntimeError as e:
         return web.json_response({"error": str(e)}, status=400)
