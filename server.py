@@ -62,11 +62,7 @@ user_jobs = {}
 MAX_GLOBAL = int(os.environ.get("MAX_JOBS", "2"))
 MAX_PER_USER = 1
 HLS_RE = re.compile(r"\.(m3u8|mpd)(?:$|[?#])", re.I)
-TORRENT_MAX = int(os.environ.get("TORRENT_MAX_MB", "1536")) * 1048576
-TORRENT_SECONDS = int(os.environ.get("TORRENT_SECONDS", "900"))
-TORRENT_STALL = int(os.environ.get("TORRENT_STALL_SECONDS", "180"))
 HLS_SECONDS = int(os.environ.get("HLS_SECONDS", "1200"))
-torrent_slots = asyncio.Semaphore(1)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 
@@ -81,10 +77,6 @@ def scrub(text):
 
 def safe_url(url):
     """Reject non-http(s) URLs and hosts that resolve to private, loopback, link-local or metadata addresses."""
-    if str(url).lower().startswith("magnet:"):
-        if "xt=urn:btih:" not in str(url).lower():
-            raise RuntimeError("blocked: that is not a valid magnet link")
-        return url
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
         raise RuntimeError("blocked: only plain http(s) links are allowed")
@@ -308,47 +300,6 @@ async def hls_download(url, folder, cap, seconds):
     raise RuntimeError("stream download failed: " + (last[:200] or "ffmpeg could not read it"))
 
 
-async def torrent_download(url, folder, cap, seconds, stall):
-    """Fetch a magnet or .torrent with aria2c, with a size cap and a wall-clock cap."""
-    os.makedirs(folder, exist_ok=True)
-    cmd = ["aria2c", "--dir", folder, "--seed-time=0", "--file-allocation=none",
-           "--summary-interval=0", "--console-log-level=warn", "--download-result=hide",
-           "--max-concurrent-downloads=1", "--bt-stop-timeout=%d" % stall,
-           "--bt-save-metadata=false", "--bt-enable-lpd=false", "--follow-torrent=mem",
-           "--user-agent", UA, "--", url]
-    p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-
-    async def watch():
-        while p.returncode is None:
-            await asyncio.sleep(5)
-            if dir_size(folder) > cap:
-                p.kill()
-                return "size"
-        return None
-
-    mon = asyncio.ensure_future(watch())
-    try:
-        out, err = await asyncio.wait_for(p.communicate(), seconds)
-    except asyncio.TimeoutError:
-        p.kill()
-        await p.communicate()
-        raise RuntimeError("the torrent did not finish in %d minutes. The free server is slow; try a smaller one." % (seconds // 60))
-    finally:
-        if not mon.done():
-            mon.cancel()
-    if mon.done() and mon.exception() is None and mon.result() == "size":
-        raise RuntimeError("that torrent is bigger than my %d MB cap (stopped after %d MB)"
-                           % (cap // 1048576, dir_size(folder) // 1048576))
-    err = (err or b"").decode("utf8", "replace")
-    best = biggest_file(folder)
-    if not best or best[1] == 0:
-        low = err.lower()
-        if "no peers" in low or "errorcode=1" in low or "timeout" in low:
-            raise RuntimeError("no peers answered. The magnet may be dead or the tracker is down.")
-        raise RuntimeError("torrent download failed: " + (err.strip().splitlines()[-1][:200] if err.strip() else "aria2 got nothing"))
-    return best[0]
-
-
 async def hls_job(job, msg_id):
     folder = os.path.join(WORKDIR, str(job.get("user_id") or job["chat_id"]), str(int(time.time())))
     try:
@@ -360,31 +311,13 @@ async def hls_job(job, msg_id):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-async def torrent_job(job, msg_id):
-    if torrent_slots.locked():
-        await bot_api("editMessageText", chat_id=job["chat_id"], message_id=msg_id,
-                      text="One torrent at a time on this server. Send this again when the running one finishes.")
-        raise RuntimeError("busy: a torrent is already running")
-    async with torrent_slots:
-        folder = os.path.join(WORKDIR, str(job.get("user_id") or job["chat_id"]), "torrent-" + str(int(time.time())))
-        try:
-            free = shutil.disk_usage(WORKDIR).free
-            cap = min(TORRENT_MAX, LIMIT, free - 100 * 1048576)
-            path = await torrent_download(job["url"], folder, cap, TORRENT_SECONDS, TORRENT_STALL)
-            return await upload_file_path(job, msg_id, path)
-        finally:
-            shutil.rmtree(folder, ignore_errors=True)
-
-
 async def handle_job(job):
     chat_id, reply_to = job["chat_id"], job.get("reply_to")
     msg_id = await say(chat_id, reply_to, "Starting...")
     try:
         done = None
         low = job["url"].lower()
-        if low.startswith("magnet:") or urlparse(job["url"]).path.lower().endswith(".torrent"):
-            done = await torrent_job(job, msg_id)
-        elif HLS_RE.search(job["url"]):
+        if HLS_RE.search(job["url"]):
             done = await hls_job(job, msg_id)
         elif not YTDLP_HOSTS.search(job["url"]) and job.get("mode") != "audio":
             done = await stream_job(job, msg_id)
@@ -632,14 +565,12 @@ async def post_probe(req):
     cap = int(body.get("max_mb") or 200) * 1048576
     folder = tempfile.mkdtemp(prefix="probe-", dir=WORKDIR if os.path.isdir(WORKDIR) else "/tmp")
     started = time.time()
-    kind = "torrent" if (url.lower().startswith("magnet:") or urlparse(url).path.lower().endswith(".torrent")) else ("hls" if HLS_RE.search(url) else "direct")
+    kind = "hls" if HLS_RE.search(url) else "direct"
     try:
-        if kind == "torrent":
-            path = await torrent_download(url, folder, cap, seconds, min(60, seconds))
-        elif kind == "hls":
+        if kind == "hls":
             path = await hls_download(url, folder, cap, seconds)
         else:
-            return web.json_response({"error": "probe handles magnet and hls/mpd links"}, status=400)
+            return web.json_response({"error": "probe handles hls/mpd links"}, status=400)
         return web.json_response({"ok": True, "kind": kind, "name": os.path.basename(path),
                                   "bytes": os.path.getsize(path), "seconds": round(time.time() - started, 1)})
     except RuntimeError as e:
